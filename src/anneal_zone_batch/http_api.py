@@ -23,9 +23,12 @@ class AnnealHttpRouter:
             ("GET", "/healthz", self._handle_healthz),
             ("GET", "/routes", self._handle_routes),
             ("GET", "/api/v1/parity", self._handle_parity),
+            ("GET", "/api/v1/resource-gate", self._handle_resource_gate),
             ("POST", "/api/v1/batches/reduce", self._handle_reduce),
             ("POST", "/api/v1/coils/commit", self._handle_commit),
             ("POST", "/api/v1/coils/retract", self._handle_retract),
+            ("POST", "/api/v1/coils/verify-parity", self._handle_verify_coil_parity),
+            ("POST", "/api/v1/furnace/co-compute", self._handle_co_compute),
             ("POST", "/api/v1/recipes/activate", self._handle_activate_recipe),
             ("POST", "/api/v1/recipes/rollback", self._handle_rollback_recipe),
         )
@@ -97,6 +100,23 @@ class AnnealHttpRouter:
         shard_id = str(body["shard_id"])
         expected_lock_rev = int(body["expected_lock_rev"])
         return 200, self._coord.retract_coil_shard(coil_id, shard_id, expected_lock_rev)
+
+    def _handle_verify_coil_parity(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        coil_id = str(body["coil_id"])
+        records = body.get("records")
+        if not isinstance(records, list):
+            raise ValueError("records must be a JSON array")
+        return 200, self._coord.verify_coil_booking_parity(coil_id, records)
+
+    def _handle_co_compute(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        jobs = body.get("jobs")
+        if not isinstance(jobs, list) or not jobs:
+            raise ValueError("jobs must be a non-empty JSON array")
+        return 200, self._coord.co_compute_furnace_batch(jobs)
+
+    def _handle_resource_gate(self, _body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        base_count = int(_body.get("base_count", 300)) if _body else 300
+        return 200, self._coord.run_resource_gate(base_count=base_count)
 
     def _handle_activate_recipe(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         recipe_rev = int(body["recipe_rev"])

@@ -35,6 +35,12 @@ def _build_parser() -> argparse.ArgumentParser:
     bench_p = sub.add_parser("bench", help="Run O(N) scaling and memory benchmark probe")
     bench_p.add_argument("--items", type=int, default=400, help="Largest batch size N to probe")
 
+    gate_p = sub.add_parser(
+        "resource-gate",
+        help="Adjudicate 4x measurement points against the 5x time and peak-memory budget",
+    )
+    gate_p.add_argument("--base-items", type=int, default=300, help="Baseline measurement-point count")
+
     sub.add_parser("fault-replay", aliases=["fuzz"], help="Replay concurrency, mask, and rollback faults")
 
     serve_p = sub.add_parser("serve", help="Start ThreadingHTTPServer REST API")
@@ -82,6 +88,11 @@ def run_bench_payload(coord: AnnealBatchCoordinator, items: int) -> dict:
     }
 
 
+def run_resource_gate_payload(coord: AnnealBatchCoordinator, base_items: int) -> dict:
+    report = coord.run_resource_gate(base_count=max(50, base_items))
+    return {"command": "resource-gate", **report}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
@@ -111,6 +122,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             out = run_bench_payload(coord, args.items)
             print(json.dumps(out, ensure_ascii=False, indent=2))
             return 0 if out["linear_scaling_ok"] else 1
+        if args.command == "resource-gate":
+            out = run_resource_gate_payload(coord, args.base_items)
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+            return 0 if out["passed"] else 1
         if args.command in ("fault-replay", "fuzz"):
             out = coord.run_fault_replay()
             out["command"] = "fault-replay"

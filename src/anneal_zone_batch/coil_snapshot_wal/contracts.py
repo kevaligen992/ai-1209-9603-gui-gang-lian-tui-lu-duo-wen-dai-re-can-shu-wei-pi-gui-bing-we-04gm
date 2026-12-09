@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 
 from anneal_zone_batch.tension_accum_loop.contracts import TensionParameterState
+from anneal_zone_batch.zone_heat_reducer.contracts import ShardReductionEnvelope
 
 
 class WalStoreError(RuntimeError):
@@ -47,7 +48,12 @@ class CoilSnapshotRecord:
 
 @dataclass(frozen=True)
 class WalCommitReceipt:
-    """Receipt returned after an atomic or deduplicated WAL shard commit."""
+    """Receipt returned after an atomic or deduplicated WAL shard commit.
+
+    On a deduplicated retry the receipt is rebuilt from the original journal row, so
+    ``recorded_state`` / ``recorded_digest`` always reflect the original booking and
+    never the recomputed values of the retry attempt.
+    """
 
     coil_id: str
     shard_id: str
@@ -56,6 +62,24 @@ class WalCommitReceipt:
     lock_rev: int
     deduplicated: bool
     status: str
+    recorded_state: Optional[TensionParameterState] = None
+    recorded_digest: str = ""
+
+
+@dataclass(frozen=True)
+class JournaledShard:
+    """One COMMITTED shard row with its associative reduction envelope for deterministic rebuild."""
+
+    seq_id: int
+    idempotency_key: str
+    coil_id: str
+    shard_id: str
+    recipe_rev: int
+    lock_rev_after: int
+    status: str
+    envelope: Optional[ShardReductionEnvelope]
+    param_state: TensionParameterState
+    reduction_digest: str
 
 
 @dataclass(frozen=True)

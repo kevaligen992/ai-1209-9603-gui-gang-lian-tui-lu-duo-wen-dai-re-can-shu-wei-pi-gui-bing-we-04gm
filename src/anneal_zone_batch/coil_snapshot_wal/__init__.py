@@ -3,6 +3,7 @@
 from .contracts import (
     AnnealRecipeRecord,
     CoilSnapshotRecord,
+    JournaledShard,
     OptimisticLockConflict,
     RecipeNotFoundError,
     RecipeRollbackReceipt,
@@ -16,6 +17,7 @@ __all__ = [
     "AnnealRecipeRecord",
     "CoilSnapshotRecord",
     "CoilSnapshotWalStore",
+    "JournaledShard",
     "OptimisticLockConflict",
     "RecipeNotFoundError",
     "RecipeRollbackReceipt",

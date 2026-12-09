@@ -6,15 +6,21 @@ import json
 import sqlite3
 import threading
 import time
+from decimal import Decimal
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Sequence, Tuple
 
 from anneal_zone_batch.strip_bias_fence.contracts import StaleRecipeFenceError
 from anneal_zone_batch.tension_accum_loop.contracts import TensionParameterState
+from anneal_zone_batch.zone_heat_reducer.contracts import (
+    ShardReductionEnvelope,
+    ZoneAccumulatorState,
+)
 
 from .contracts import (
     AnnealRecipeRecord,
     CoilSnapshotRecord,
+    JournaledShard,
     OptimisticLockConflict,
     RecipeNotFoundError,
     RecipeRollbackReceipt,
@@ -56,6 +62,73 @@ def _deserialize_state(payload: str) -> TensionParameterState:
     )
 
 
+def _serialize_zone_state(state: ZoneAccumulatorState) -> dict:
+    return {
+        "zone_code": state.zone_code,
+        "active_count": state.active_count,
+        "masked_count": state.masked_count,
+        "weight_sum": str(state.weight_sum),
+        "anchor_temp_c": str(state.anchor_temp_c),
+        "temp_m1": str(state.temp_m1),
+        "temp_m2": str(state.temp_m2),
+        "flux_sum": str(state.flux_sum),
+        "flux_sq_sum": str(state.flux_sq_sum),
+        "tension_sum": str(state.tension_sum),
+        "stress_sum": str(state.stress_sum),
+        "has_anchor": bool(state.has_anchor),
+    }
+
+
+def _deserialize_zone_state(raw: dict) -> ZoneAccumulatorState:
+    return ZoneAccumulatorState(
+        zone_code=str(raw["zone_code"]),
+        active_count=int(raw["active_count"]),
+        masked_count=int(raw["masked_count"]),
+        weight_sum=Decimal(raw["weight_sum"]),
+        anchor_temp_c=Decimal(raw["anchor_temp_c"]),
+        temp_m1=Decimal(raw["temp_m1"]),
+        temp_m2=Decimal(raw["temp_m2"]),
+        flux_sum=Decimal(raw["flux_sum"]),
+        flux_sq_sum=Decimal(raw["flux_sq_sum"]),
+        tension_sum=Decimal(raw["tension_sum"]),
+        stress_sum=Decimal(raw["stress_sum"]),
+        has_anchor=bool(raw["has_anchor"]),
+    )
+
+
+def serialize_envelope(envelope: ShardReductionEnvelope) -> str:
+    """Serialize an associative reduction envelope (Decimal accumulators) to JSON text."""
+    payload = {
+        "shard_ids": list(envelope.shard_ids),
+        "recipe_rev": envelope.recipe_rev,
+        "total_active": envelope.total_active,
+        "total_masked": envelope.total_masked,
+        "reduction_digest": envelope.reduction_digest,
+        "zone_states": {
+            zone: _serialize_zone_state(state) for zone, state in envelope.zone_states.items()
+        },
+    }
+    return json.dumps(payload, sort_keys=True)
+
+
+def deserialize_envelope(payload: str) -> ShardReductionEnvelope:
+    """Rebuild a reduction envelope from its serialized accumulator snapshot."""
+    raw = json.loads(payload)
+    zone_states = {
+        zone: _deserialize_zone_state(state_raw)
+        for zone, state_raw in raw["zone_states"].items()
+    }
+    return ShardReductionEnvelope(
+        shard_ids=tuple(raw["shard_ids"]),
+        recipe_rev=int(raw["recipe_rev"]),
+        zone_states=zone_states,
+        zone_stats={},
+        total_active=int(raw.get("total_active", 0)),
+        total_masked=int(raw.get("total_masked", 0)),
+        reduction_digest=str(raw.get("reduction_digest", "")),
+    )
+
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS anneal_recipes (
     recipe_rev INTEGER PRIMARY KEY,
@@ -88,9 +161,14 @@ CREATE TABLE IF NOT EXISTS commit_journal (
     status TEXT NOT NULL,
     param_json TEXT NOT NULL,
     reduction_digest TEXT NOT NULL,
+    envelope_json TEXT NOT NULL DEFAULT '',
     created_at_ms INTEGER NOT NULL
 );
 """
+
+
+def _column_names(cur: sqlite3.Cursor, table: str) -> set[str]:
+    return {str(row[1]) for row in cur.execute(f"PRAGMA table_info({table})").fetchall()}
 
 
 class CoilSnapshotWalStore:
@@ -121,6 +199,9 @@ class CoilSnapshotWalStore:
             cur.execute("PRAGMA synchronous=NORMAL")
             cur.execute("PRAGMA foreign_keys=ON")
             cur.executescript(_SCHEMA_SQL)
+            # Forward migration for journals created before envelope persistence existed.
+            if "envelope_json" not in _column_names(cur, "commit_journal"):
+                cur.execute("ALTER TABLE commit_journal ADD COLUMN envelope_json TEXT NOT NULL DEFAULT ''")
             if cur.execute("SELECT COUNT(*) FROM anneal_recipes").fetchone()[0] == 0:
                 cur.execute(
                     "INSERT INTO anneal_recipes VALUES (1, 820.0, 850.0, 610.0, 24.0, 'ACTIVE', ?)",
@@ -163,6 +244,51 @@ class CoilSnapshotWalStore:
         if row is not None:
             return _deserialize_state(str(row["param_json"])), str(row["reduction_digest"])
         return TensionParameterState(recipe_rev=max_recipe_rev), ""
+
+    def _row_to_journaled_shard(self, row: sqlite3.Row) -> JournaledShard:
+        envelope_text = str(row["envelope_json"] or "")
+        envelope = deserialize_envelope(envelope_text) if envelope_text else None
+        return JournaledShard(
+            seq_id=int(row["seq_id"]),
+            idempotency_key=str(row["idempotency_key"]),
+            coil_id=str(row["coil_id"]),
+            shard_id=str(row["shard_id"]),
+            recipe_rev=int(row["recipe_rev"]),
+            lock_rev_after=int(row["lock_rev_after"]),
+            status=str(row["status"]),
+            envelope=envelope,
+            param_state=_deserialize_state(str(row["param_json"])),
+            reduction_digest=str(row["reduction_digest"]),
+        )
+
+    def load_committed_shards(
+        self,
+        coil_id: str,
+        max_recipe_rev: Optional[int] = None,
+    ) -> Tuple[JournaledShard, ...]:
+        """Replay the committed journal for one coil in deterministic append order."""
+        with self._lock:
+            if max_recipe_rev is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM commit_journal WHERE coil_id = ? AND status = 'COMMITTED' ORDER BY seq_id ASC",
+                    (coil_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM commit_journal WHERE coil_id = ? AND status = 'COMMITTED' "
+                    "AND recipe_rev <= ? ORDER BY seq_id ASC",
+                    (coil_id, max_recipe_rev),
+                ).fetchall()
+            return tuple(self._row_to_journaled_shard(row) for row in rows)
+
+    def load_committed_envelopes(
+        self,
+        coil_id: str,
+        max_recipe_rev: Optional[int] = None,
+    ) -> Tuple[ShardReductionEnvelope, ...]:
+        """Return only the stored reduction envelopes for deterministic full-coil rebuild."""
+        shards = self.load_committed_shards(coil_id, max_recipe_rev=max_recipe_rev)
+        return tuple(sh.envelope for sh in shards if sh.envelope is not None)
 
     def get_active_recipe(self) -> AnnealRecipeRecord:
         with self._lock:
@@ -242,11 +368,13 @@ class CoilSnapshotWalStore:
         expected_lock_rev: int,
         param_state: TensionParameterState,
         reduction_digest: str,
+        envelope: Optional[ShardReductionEnvelope] = None,
     ) -> WalCommitReceipt:
         """Persist coil state atomically under BEGIN IMMEDIATE, idempotency, and optimistic locking."""
         if not idempotency_key.strip():
             raise WalStoreError("idempotency_key must be non-empty")
         now = _now_ms()
+        envelope_json = serialize_envelope(envelope) if envelope is not None else ""
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -254,6 +382,7 @@ class CoilSnapshotWalStore:
                     "SELECT * FROM commit_journal WHERE idempotency_key = ?", (idempotency_key,)
                 ).fetchone()
                 if existing is not None:
+                    # Idempotent retry: echo the original booking verbatim, never the retry's values.
                     self._conn.execute("COMMIT")
                     return WalCommitReceipt(
                         coil_id=str(existing["coil_id"]),
@@ -263,6 +392,8 @@ class CoilSnapshotWalStore:
                         lock_rev=int(existing["lock_rev_after"]),
                         deduplicated=True,
                         status=str(existing["status"]),
+                        recorded_state=_deserialize_state(str(existing["param_json"])),
+                        recorded_digest=str(existing["reduction_digest"]),
                     )
 
                 active_rev = self._active_rev_unlocked()
@@ -283,11 +414,11 @@ class CoilSnapshotWalStore:
                 self._upsert_snapshot_unlocked(coil_id, next_lock, param_state, reduction_digest, now)
                 self._conn.execute(
                     "INSERT INTO commit_journal (idempotency_key, coil_id, shard_id, recipe_rev, "
-                    "lock_rev_after, status, param_json, reduction_digest, created_at_ms) "
-                    "VALUES (?, ?, ?, ?, ?, 'COMMITTED', ?, ?, ?)",
+                    "lock_rev_after, status, param_json, reduction_digest, envelope_json, created_at_ms) "
+                    "VALUES (?, ?, ?, ?, ?, 'COMMITTED', ?, ?, ?, ?)",
                     (
                         idempotency_key, coil_id, shard_id, param_state.recipe_rev,
-                        next_lock, _serialize_state(param_state), reduction_digest, now,
+                        next_lock, _serialize_state(param_state), reduction_digest, envelope_json, now,
                     ),
                 )
                 self._conn.execute("COMMIT")
@@ -295,12 +426,20 @@ class CoilSnapshotWalStore:
                     coil_id=coil_id, shard_id=shard_id, idempotency_key=idempotency_key,
                     recipe_rev=param_state.recipe_rev, lock_rev=next_lock,
                     deduplicated=False, status="COMMITTED",
+                    recorded_state=param_state, recorded_digest=reduction_digest,
                 )
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
 
-    def retract_coil_shard(self, coil_id: str, shard_id: str, expected_lock_rev: int) -> WalRetractReceipt:
+    def retract_coil_shard(
+        self,
+        coil_id: str,
+        shard_id: str,
+        expected_lock_rev: int,
+        restored_state_override: Optional[TensionParameterState] = None,
+        restored_digest_override: Optional[str] = None,
+    ) -> WalRetractReceipt:
         """Retract a late/corrupted shard commit and restore coil snapshot from remaining history."""
         now = _now_ms()
         with self._lock:
@@ -331,7 +470,12 @@ class CoilSnapshotWalStore:
                     "WHERE coil_id = ? AND shard_id = ? AND status = 'COMMITTED'",
                     (coil_id, shard_id),
                 )
-                restored, digest = self._restore_from_journal_unlocked(coil_id, self._active_rev_unlocked())
+                if restored_state_override is not None and restored_digest_override is not None:
+                    restored, digest = restored_state_override, restored_digest_override
+                else:
+                    restored, digest = self._restore_from_journal_unlocked(
+                        coil_id, self._active_rev_unlocked()
+                    )
                 next_lock = current_lock + 1
                 self._upsert_snapshot_unlocked(coil_id, next_lock, restored, digest, now)
                 self._conn.execute("COMMIT")

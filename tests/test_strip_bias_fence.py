@@ -68,7 +68,7 @@ class TestStripBiasFence(unittest.TestCase):
         hot_samples = [self._sample(i * 100, 860.0) for i in range(1, 5)]
         c_hot, _ = self.pad.condition_batch(hot_samples)
         env_hot = self.reducer.reduce_samples(c_hot)
-        decision = self.fence.evaluate_drift(env_hot)
+        decision = self.fence.evaluate_drift(env_hot, coil_id="SC2611-BASE")
         self.assertFalse(decision.admitted)
         self.assertGreater(decision.max_temp_drift_c, 18.0)
 
@@ -81,7 +81,7 @@ class TestStripBiasFence(unittest.TestCase):
         drifted = [self._sample(i * 100, 855.0) for i in range(1, 4)]
         c_drifted, _ = self.pad.condition_batch(drifted)
         with self.assertRaises(CrossCoilDriftExceededError):
-            strict_fence.evaluate_drift(self.reducer.reduce_samples(c_drifted))
+            strict_fence.evaluate_drift(self.reducer.reduce_samples(c_drifted), coil_id="SC2611-BASE")
 
     def test_stale_recipe_rev_blocked_after_promotion(self) -> None:
         self.fence.activate_recipe_rev(2)
@@ -100,3 +100,42 @@ class TestStripBiasFence(unittest.TestCase):
         self.assertIn(2, retired)
         with self.assertRaises(StaleRecipeFenceError):
             self.fence.assert_active_recipe(2)
+
+    def test_per_coil_baselines_never_overwrite_one_another(self) -> None:
+        coil_a = [self._sample(i * 100, 820.0) for i in range(1, 5)]
+        c_a, _ = self.pad.condition_batch(coil_a)
+        env_a = self.reducer.reduce_samples(c_a)
+        self.fence.register_baseline("COIL-A", env_a)
+
+        # A much hotter coil registers its own anchor under the same recipe revision.
+        hot = [
+            StripTelemetrySample(
+                coil_id="COIL-HOT",
+                pass_seq=0,
+                zone_code="heating",
+                meter_pos_mm=i * 100,
+                sample_epoch_ms=1000 + i,
+                strip_temp_c=845.0,
+                heat_flux_kw_m2=45.0,
+                strip_tension_mpa=28.0,
+                residual_stress_mpa=1.0,
+                sample_weight=1.0,
+                is_dummy_gap=False,
+                recipe_rev=1,
+            )
+            for i in range(1, 5)
+        ]
+        c_hot, _ = self.pad.condition_batch(hot)
+        self.fence.register_baseline("COIL-HOT", self.reducer.reduce_samples(c_hot))
+
+        # Coil A's anchor is untouched: a normal follow-up still passes its own gate.
+        normal = [self._sample(i * 100, 821.0) for i in range(1, 5)]
+        c_n, _ = self.pad.condition_batch(normal)
+        decision = self.fence.evaluate_drift(self.reducer.reduce_samples(c_n), coil_id="COIL-A")
+        self.assertTrue(decision.admitted)
+        self.assertEqual(decision.max_temp_drift_c, 1.0)
+
+        # And the hot coil's independent anchor remains retrievable.
+        anchor = self.fence.get_baseline("COIL-HOT", 1)
+        self.assertIsNotNone(anchor)
+        self.assertAlmostEqual(anchor.zone_mean_temp_c["heating"], 845.0, places=6)

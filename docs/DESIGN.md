@@ -49,6 +49,26 @@ Sudden thermocouple open-circuit glitches produce transient temperature/flux spi
 `coil_snapshot_wal` maintains three normalized tables:
 - `anneal_recipes`: revision metadata (`recipe_rev`, `status` in `ACTIVE`/`SUPERSEDED`/`ROLLED_BACK`).
 - `coil_accum_snapshots`: current per-coil tension parameters, reduction digest, `recipe_rev`, and monotonic `lock_rev`.
-- `commit_journal`: append-only shard commit log keyed by unique `idempotency_key` with `COMMITTED`/`RETRACTED` status.
+- `commit_journal`: append-only shard commit log keyed by unique `idempotency_key` with `COMMITTED`/`RETRACTED` status. Each row additionally stores `envelope_json`, the serialized associative `ShardReductionEnvelope` (Decimal per-zone accumulators) of that shard. Legacy journals without this column are migrated in place via `ALTER TABLE`.
 
 Every write enters `BEGIN IMMEDIATE`, validates `expected_lock_rev`, checks `idempotency_key`, and verifies `recipe_rev` against the active revision. A rollback transitions target revisions cleanly and triggers `coordinator` to purge/isolate invalidated parameter states in `tension_accum_loop` and tighten the version fence in `strip_bias_fence`.
+
+### 2.5 Deterministic Full-Coil Rebuild (Resume/Reorder Parity)
+
+A sharded commit must book the same value as a single full-coil trial, even across process restarts. Rather than applying one tension step per shard (which compounds thermal decay and breaks parity), the coordinator:
+1. Reduces the incoming shard to an associative envelope and persists it on the journal row.
+2. Loads every `COMMITTED` envelope for the coil (`load_committed_envelopes`) and merges them with the in-flight envelope through the order-insensitive `merge_envelopes`.
+3. Applies exactly one gradient step on the merged full-coil envelope from a clean `TensionAccumLoopService`, so `step_count` and the parameter vector match a one-shot trial regardless of shard count, ordering, or restart.
+Retraction rebuilds the same way while excluding the retracted shard, and `verify_coil_booking_parity` compares the rebuilt journal state against an independently computed full-coil trial (digest equality plus parameter-vector tolerance).
+
+### 2.6 Idempotent Receipts Echo the Original Booking
+
+On a duplicate `idempotency_key`, `commit_coil_shard` short-circuits before any accumulator or `lock_rev` mutation and returns a `WalCommitReceipt` whose `recorded_state`/`recorded_digest` are deserialized from the original journal row. A retry therefore executes its side effects at most once and its receipt can never reflect the retry's recomputed values.
+
+### 2.7 Per-Coil Drift Anchors & Joint Co-Compute Adjudication
+
+`strip_bias_fence` stores steady-state anchors in a `(recipe_rev, coil_id)` map instead of one slot per revision, so a hot neighbor coil can never overwrite another coil's baseline and inflate its drift. `coordinator.co_compute_furnace_batch` performs the joint reduction of all coils sharing a furnace in one pass for timeliness, then runs the drift gate and WAL booking per coil; only admitted coils are booked, and the per-coil rebuild of 2.5 guarantees each booked value still equals its own full-coil trial.
+
+### 2.8 4x/5x Resource Gate
+
+`anneal_parity_check.run_quadruple_load_gate` measures the pipeline at `N` and `4N` after warmup, taking the minimum elapsed time and median `tracemalloc` peak across repeats. The single-pass, fixed-memory accumulator design keeps both ratios under the 5x budget; the gate returns explicit `time_within_budget` / `memory_within_budget` flags rather than a loose linearity heuristic.

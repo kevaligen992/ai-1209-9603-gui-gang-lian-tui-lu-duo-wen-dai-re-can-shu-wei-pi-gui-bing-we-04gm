@@ -51,3 +51,13 @@ class TestAnnealParityCheck(unittest.TestCase):
         a = generate_coil_telemetry(num_items=15, seed=123)
         b = generate_coil_telemetry(num_items=15, seed=123)
         self.assertEqual(a, b)
+
+    def test_quadruple_load_gate_keeps_time_and_memory_within_five_x(self) -> None:
+        gate = self.parity.run_quadruple_load_gate(base_count=160, repeats=3)
+        self.assertEqual(gate.scaled_item_count, 640)
+        self.assertEqual(gate.load_multiplier, 4)
+        self.assertLessEqual(gate.elapsed_ratio, 5.0)
+        self.assertLessEqual(gate.memory_ratio, 5.0)
+        self.assertTrue(gate.time_within_budget)
+        self.assertTrue(gate.memory_within_budget)
+        self.assertTrue(gate.passed)

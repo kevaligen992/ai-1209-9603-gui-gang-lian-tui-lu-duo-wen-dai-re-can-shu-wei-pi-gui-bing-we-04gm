@@ -5,6 +5,7 @@ from .contracts import (
     ParityAuditReport,
     ParityCheckError,
     ParityModeDelta,
+    QuadrupleLoadGateReport,
     ScalingBenchReport,
 )
 from .service import AnnealParityCheckService, generate_coil_telemetry
@@ -15,6 +16,7 @@ __all__ = [
     "ParityAuditReport",
     "ParityCheckError",
     "ParityModeDelta",
+    "QuadrupleLoadGateReport",
     "ScalingBenchReport",
     "generate_coil_telemetry",
 ]

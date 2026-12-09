@@ -55,6 +55,22 @@ Canonical sorting by this 4-tuple ensures deterministic reduction order regardle
 
 - **SQLite WAL Store**: Uses `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, and `BEGIN IMMEDIATE` write transactions.
 - **Optimistic Concurrency**: `commit_coil_shard` checks `expected_lock_rev` against stored `lock_rev`; mismatches raise `OptimisticLockConflict` without partial writes.
-- **Idempotency**: Duplicate `idempotency_key` submissions return the recorded commit result (`deduplicated=True`) without mutating accumulators or incrementing `lock_rev`.
+- **Idempotency**: Duplicate `idempotency_key` submissions return the recorded commit result (`deduplicated=True`) without mutating accumulators or incrementing `lock_rev`. The deduplicated receipt is rebuilt from the original journal row (`recorded_state` / `recorded_digest`), so a retry is applied at most once and the receipt always mirrors the original booking even when the retry carries different payload values.
 - **Late-Shard Retraction**: `retract_coil_shard` marks the target journal entry `RETRACTED` and deterministically recomputes coil state from active remaining shards.
+
+### 3.1 Single-Coil Booking = Full-Coil Trial (Resume / Reorder Invariant)
+
+- Every committed shard persists its associative `ShardReductionEnvelope` (high-precision per-zone accumulators) in `commit_journal.envelope_json`.
+- On each booking the coordinator replays **all** of the coil's committed shard envelopes from the WAL, merges them associatively with the in-flight shard, and applies exactly **one** tension gradient step from a clean base state.
+- Consequently the booked parameter vector and `reduction_digest` are identical to a single full-coil trial whether telemetry arrives as one batch, micro-batches, arbitrarily reordered shards, an interrupted/resumed stream, or a restarted process replaying a file-backed journal. `AnnealBatchCoordinator.verify_coil_booking_parity(...)` is the system adjudication entry point and asserts `digest_matched` plus a parameter-vector diff within `parity_abs_tol`.
+
+### 3.2 Per-Coil Steady-State Isolation & Joint Co-Compute Adjudication
+
+- Drift-gate baselines are keyed by `(recipe_rev, coil_id)`, never by recipe revision alone. Readings from other coils therefore cannot overwrite a coil's anchor or distort its steady-state check.
+- `co_compute_furnace_batch(...)` reduces many coils of one furnace in a single joint pass (keeping pace with out-of-furnace booking), then adjudicates each coil independently against its own baseline. Only coils whose single-coil gate passes are booked; rejected coils leave the ledger untouched. The system, not the caller, decides which coils pass.
 - **Cross-Module Recipe Rollback**: Rolling back to `target_recipe_rev` invalidates newer revisions in the WAL store, clears/isolates stale revision states in the tension accumulator loop, and updates the active revision fence in `strip_bias_fence`.
+
+## 4. Resource Contract: 4x Points within 5x Time & Memory
+
+- When the measurement-point count grows by a factor of four (`load_multiplier=4`), both elapsed wall-time and `tracemalloc` peak memory must remain within a factor of five (`time_budget_multiplier=memory_budget_multiplier=5.0`).
+- `AnnealParityCheckService.run_quadruple_load_gate(...)` measures after warmup, takes the best timing run and the median peak-memory run to suppress scheduler noise, and returns `passed = time_within_budget AND memory_within_budget`. The reduction stays single-pass and O(N) in both dimensions; dummy masks and fixed-stride slices bound working memory.

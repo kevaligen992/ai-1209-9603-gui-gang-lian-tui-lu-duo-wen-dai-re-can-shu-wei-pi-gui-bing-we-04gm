@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from statistics import median
-from typing import Dict, Iterable, List, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from anneal_zone_batch.furnace_strip_feed.contracts import CanonicalCoord, StripTelemetrySample, VALID_ZONES
 from anneal_zone_batch.tension_accum_loop.contracts import TensionParameterState
@@ -40,7 +40,9 @@ class StripBiasFenceService:
             raise BiasFenceError("spike_z_limit must be > 0")
         self._active_recipe_rev = active_recipe_rev
         self._retired_revs: set[int] = set()
-        self._baselines: Dict[int, CoilBaselineAnchor] = {}
+        # Per-coil anchors keyed by (recipe_rev, coil_id) so other coils can never overwrite
+        # one another's steady-state baseline and contaminate the drift gate.
+        self._baselines: Dict[Tuple[int, str], CoilBaselineAnchor] = {}
 
     @property
     def policy(self) -> BiasFencePolicy:
@@ -74,10 +76,10 @@ class StripBiasFenceService:
         """Block any revision newer than target_recipe_rev and purge stale baseline anchors."""
         if target_recipe_rev < 1:
             raise BiasFenceError("target_recipe_rev must be >= 1")
-        invalidated = sorted(rev for rev in list(self._baselines.keys()) if rev > target_recipe_rev)
-        for rev in invalidated:
-            del self._baselines[rev]
-        retired_now = list(invalidated)
+        invalidated = [key for key in list(self._baselines.keys()) if key[0] > target_recipe_rev]
+        for key in invalidated:
+            del self._baselines[key]
+        retired_now = sorted({rev for rev, _coil in invalidated})
         for rev in range(target_recipe_rev + 1, max(self._active_recipe_rev, target_recipe_rev) + 1):
             self._retired_revs.add(rev)
             if rev not in retired_now:
@@ -148,7 +150,7 @@ class StripBiasFenceService:
         )
 
     def register_baseline(self, coil_id: str, envelope: ShardReductionEnvelope) -> CoilBaselineAnchor:
-        """Record steady-state coil thermal/stress anchor for the active recipe revision."""
+        """Record a per-coil steady-state thermal/stress anchor for the active recipe revision."""
         self.assert_active_recipe(envelope.recipe_rev)
         temps = {
             z: st.mean_temp_c
@@ -166,18 +168,34 @@ class StripBiasFenceService:
             zone_mean_temp_c=temps,
             zone_mean_stress_mpa=stresses,
         )
-        self._baselines[envelope.recipe_rev] = anchor
+        self._baselines[(envelope.recipe_rev, coil_id)] = anchor
         return anchor
+
+    def get_baseline(self, coil_id: str, recipe_rev: int) -> Optional[CoilBaselineAnchor]:
+        """Return the steady-state anchor registered for one coil, or ``None`` when absent."""
+        return self._baselines.get((recipe_rev, coil_id))
 
     def evaluate_drift(
         self,
         envelope: ShardReductionEnvelope,
         prev_param_state: TensionParameterState | None = None,
         next_param_state: TensionParameterState | None = None,
+        coil_id: str | None = None,
     ) -> DriftGateDecision:
-        """Validate recipe currency and cross-coil temperature/stress drift against baseline."""
+        """Validate recipe currency and a coil's own temperature/stress drift against its baseline.
+
+        When ``coil_id`` is omitted the gate compares against any anchor registered for the
+        envelope's shard ids; a missing baseline means the first booking of a coil is admitted.
+        """
         self.assert_active_recipe(envelope.recipe_rev)
-        baseline = self._baselines.get(envelope.recipe_rev)
+        baseline: Optional[CoilBaselineAnchor] = None
+        if coil_id is not None:
+            baseline = self._baselines.get((envelope.recipe_rev, coil_id))
+        else:
+            for key, anchor in self._baselines.items():
+                if key[0] == envelope.recipe_rev and anchor.coil_id in envelope.shard_ids:
+                    baseline = anchor
+                    break
 
         max_temp_drift = 0.0
         max_stress_drift = 0.0

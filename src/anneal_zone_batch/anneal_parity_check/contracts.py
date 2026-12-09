@@ -56,3 +56,27 @@ class ScalingBenchReport:
     size_ratio_last_to_first: float
     linear_scaling_ok: bool
     peak_memory_kb: float
+
+
+@dataclass(frozen=True)
+class QuadrupleLoadGateReport:
+    """Resource adjudication when the measurement-point count grows 4x.
+
+    Both elapsed wall-time and tracemalloc peak memory must stay within the configured budget
+    (default 5x) even though input size quadruples.
+    """
+
+    base_item_count: int
+    scaled_item_count: int
+    load_multiplier: int
+    time_budget_multiplier: float
+    memory_budget_multiplier: float
+    base_elapsed_ms: float
+    scaled_elapsed_ms: float
+    elapsed_ratio: float
+    base_peak_memory_kb: float
+    scaled_peak_memory_kb: float
+    memory_ratio: float
+    time_within_budget: bool
+    memory_within_budget: bool
+    passed: bool

@@ -6,6 +6,7 @@ import math
 import random
 import time
 import tracemalloc
+from statistics import median
 from typing import Iterable, List, Sequence, Tuple
 
 from anneal_zone_batch.furnace_strip_feed.contracts import IntakePolicy, StripTelemetrySample, VALID_ZONES
@@ -21,6 +22,7 @@ from .contracts import (
     BenchSamplePoint,
     ParityAuditReport,
     ParityModeDelta,
+    QuadrupleLoadGateReport,
     ScalingBenchReport,
 )
 
@@ -271,4 +273,70 @@ class AnnealParityCheckService:
             size_ratio_last_to_first=round(size_ratio, 3),
             linear_scaling_ok=linear_ok,
             peak_memory_kb=round(max_peak_kb, 2),
+        )
+
+    def run_quadruple_load_gate(
+        self,
+        base_count: int = 300,
+        load_multiplier: int = 4,
+        time_budget_multiplier: float = 5.0,
+        memory_budget_multiplier: float = 5.0,
+        repeats: int = 5,
+    ) -> QuadrupleLoadGateReport:
+        """Adjudicate the 4x-points / 5x-time-and-memory resource contract.
+
+        Timing uses the best (minimum) run after a warmup to remove cold-start and scheduler
+        noise, while peak memory uses the median across runs. The pipeline stays single-pass
+        and O(N) in both time and working memory.
+        """
+        if load_multiplier < 2 or base_count < 1:
+            raise ValueError("base_count must be >= 1 and load_multiplier >= 2")
+        if time_budget_multiplier <= 0.0 or memory_budget_multiplier <= 0.0:
+            raise ValueError("budget multipliers must be > 0")
+
+        scaled_count = base_count * load_multiplier
+        base_data = generate_coil_telemetry(base_count, seed=202, recipe_rev=1)
+        scaled_data = generate_coil_telemetry(scaled_count, seed=203, recipe_rev=1)
+        runs = max(1, repeats)
+
+        # Warmup so first-run import/JIT/cache effects never enter the measured ratios.
+        self._run_pipeline(base_data, batch_size=16, recipe_rev=1)
+        self._run_pipeline(scaled_data, batch_size=16, recipe_rev=1)
+
+        def _measure(data: Sequence[StripTelemetrySample]) -> Tuple[float, float]:
+            elapsed_runs: List[float] = []
+            peak_runs: List[float] = []
+            for _ in range(runs):
+                tracemalloc.start()
+                t0 = time.perf_counter()
+                self._run_pipeline(data, batch_size=16, recipe_rev=1)
+                elapsed_runs.append(max(time.perf_counter() - t0, 1e-6) * 1000.0)
+                _, peak_bytes = tracemalloc.get_traced_memory()
+                tracemalloc.stop()
+                peak_runs.append(peak_bytes / 1024.0)
+            return min(elapsed_runs), median(peak_runs)
+
+        base_elapsed_ms, base_peak_kb = _measure(base_data)
+        scaled_elapsed_ms, scaled_peak_kb = _measure(scaled_data)
+
+        elapsed_ratio = scaled_elapsed_ms / max(base_elapsed_ms, 1e-6)
+        memory_ratio = scaled_peak_kb / max(base_peak_kb, 1e-6)
+        time_ok = math.isfinite(elapsed_ratio) and elapsed_ratio <= time_budget_multiplier
+        memory_ok = math.isfinite(memory_ratio) and memory_ratio <= memory_budget_multiplier
+
+        return QuadrupleLoadGateReport(
+            base_item_count=base_count,
+            scaled_item_count=scaled_count,
+            load_multiplier=load_multiplier,
+            time_budget_multiplier=time_budget_multiplier,
+            memory_budget_multiplier=memory_budget_multiplier,
+            base_elapsed_ms=round(base_elapsed_ms, 3),
+            scaled_elapsed_ms=round(scaled_elapsed_ms, 3),
+            elapsed_ratio=round(elapsed_ratio, 3),
+            base_peak_memory_kb=round(base_peak_kb, 2),
+            scaled_peak_memory_kb=round(scaled_peak_kb, 2),
+            memory_ratio=round(memory_ratio, 3),
+            time_within_budget=time_ok,
+            memory_within_budget=memory_ok,
+            passed=time_ok and memory_ok,
         )

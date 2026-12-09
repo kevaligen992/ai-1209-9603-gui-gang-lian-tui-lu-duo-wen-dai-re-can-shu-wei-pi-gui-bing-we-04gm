@@ -150,6 +150,69 @@ class AnnealBatchCoordinator:
         result["isolated_spike_count"] = isolated_total
         return result
 
+    def _intake_policy(self, cutoff_epoch_ms: int | None = None) -> IntakePolicy:
+        return IntakePolicy(
+            cutoff_epoch_ms=cutoff_epoch_ms,
+            dummy_sentinel_c=float(self.settings.get("dummy_gap_sentinel", -9999.0)),
+            micro_batch_size=int(self.settings.get("default_micro_batch_size", 8)),
+        )
+
+    def _reduce_shard_to_envelope(
+        self,
+        records: Iterable[StripTelemetrySample | Mapping[str, object]],
+        shard_id: str,
+        check_recipe_rev: bool = True,
+    ) -> tuple[ShardReductionEnvelope, int]:
+        """Run one shard through the spike fence, mask filter, and deterministic reducer."""
+        policy = self._intake_policy()
+        intake = self.feed.ingest_and_slice(records, policy=policy, shard_prefix=shard_id)
+        if not intake.slices:
+            raise ValueError("no admitted telemetry slices to commit")
+
+        envelopes: List[ShardReductionEnvelope] = []
+        isolated_count = 0
+        for sl in intake.slices:
+            self.bias_fence.assert_active_recipe(sl.recipe_rev)
+            spike_rep = self.bias_fence.isolate_thermocouple_spikes(
+                sl.samples, check_recipe_rev=check_recipe_rev
+            )
+            isolated_count += len(spike_rep.isolated_samples)
+            conditioned, _ = self.pad_filter.condition_batch(spike_rep.cleaned_samples)
+            envelopes.append(
+                self.reducer.reduce_samples(conditioned, shard_id=sl.shard_id, recipe_rev=sl.recipe_rev)
+            )
+        return self.reducer.merge_envelopes(envelopes), isolated_count
+
+    def _rebuild_coil_state(
+        self,
+        coil_id: str,
+        recipe_rev: int,
+        extra_envelopes: Sequence[ShardReductionEnvelope] = (),
+        exclude_shard_ids: Sequence[str] = (),
+    ) -> tuple[ShardReductionEnvelope, TensionParameterState]:
+        """Deterministically rebuild a coil's full-coil envelope and a single tension step.
+
+        All committed shard envelopes are replayed from the WAL and merged associatively with any
+        in-flight envelopes, then exactly one gradient step is applied from a clean base state.
+        This makes single-coil booking identical to a full-coil trial regardless of how the
+        telemetry was split, reordered, or resumed across retries/restarts.
+        """
+        excluded = set(exclude_shard_ids)
+        stored = [
+            env
+            for env in self.wal_store.load_committed_envelopes(coil_id, max_recipe_rev=recipe_rev)
+            if not (env.shard_ids and all(sid in excluded for sid in env.shard_ids))
+        ]
+        envelopes = stored + [env for env in extra_envelopes if env is not None]
+        merged = self.reducer.merge_envelopes(envelopes) if envelopes else ShardReductionEnvelope.empty(recipe_rev)
+
+        loop = TensionAccumLoopService(config=self.tension_loop.config, active_recipe_rev=recipe_rev)
+        if envelopes:
+            param_state = loop.step_envelopes([merged])
+        else:
+            param_state = loop.get_state(recipe_rev)
+        return merged, param_state
+
     def commit_coil_batch(
         self,
         coil_id: str,
@@ -159,33 +222,18 @@ class AnnealBatchCoordinator:
         records: Iterable[StripTelemetrySample | Mapping[str, object]],
         cutoff_epoch_ms: int | None = None,
     ) -> Dict[str, Any]:
-        """Process a coil shard through fence + reducer + accumulator and commit atomically to WAL."""
-        policy = IntakePolicy(
-            cutoff_epoch_ms=cutoff_epoch_ms,
-            dummy_sentinel_c=float(self.settings.get("dummy_gap_sentinel", -9999.0)),
-            micro_batch_size=int(self.settings.get("default_micro_batch_size", 8)),
+        """Book one coil shard so the resulting coil state equals the full-coil trial."""
+        shard_envelope, isolated_count = self._reduce_shard_to_envelope(records, shard_id)
+
+        # Deterministic full-coil rebuild over every committed shard plus this one.
+        merged, next_param = self._rebuild_coil_state(
+            coil_id, shard_envelope.recipe_rev, extra_envelopes=[shard_envelope]
         )
-        intake = self.feed.ingest_and_slice(records, policy=policy, shard_prefix=shard_id)
-        if not intake.slices:
-            raise ValueError("no admitted telemetry slices to commit")
-
-        envelopes: List[ShardReductionEnvelope] = []
-        isolated_count = 0
-        for sl in intake.slices:
-            self.bias_fence.assert_active_recipe(sl.recipe_rev)
-            spike_rep = self.bias_fence.isolate_thermocouple_spikes(sl.samples, check_recipe_rev=True)
-            isolated_count += len(spike_rep.isolated_samples)
-            conditioned, _ = self.pad_filter.condition_batch(spike_rep.cleaned_samples)
-            envelopes.append(
-                self.reducer.reduce_samples(conditioned, shard_id=sl.shard_id, recipe_rev=sl.recipe_rev)
-            )
-
-        merged = self.reducer.merge_envelopes(envelopes)
         prev_param = self.tension_loop.get_state(merged.recipe_rev)
-        next_param = self.tension_loop.step_envelopes(envelopes)
-        drift = self.bias_fence.evaluate_drift(merged, prev_param_state=prev_param, next_param_state=next_param)
+        drift = self.bias_fence.evaluate_drift(
+            merged, prev_param_state=prev_param, next_param_state=next_param, coil_id=coil_id
+        )
         if not drift.admitted:
-            self.tension_loop.set_state(prev_param)
             return {
                 "committed": False,
                 "coil_id": coil_id,
@@ -201,9 +249,18 @@ class AnnealBatchCoordinator:
             expected_lock_rev=expected_lock_rev,
             param_state=next_param,
             reduction_digest=merged.reduction_digest,
+            envelope=shard_envelope,
         )
         if receipt.deduplicated:
-            self.tension_loop.set_state(prev_param)
+            # A retry is applied at most once: the receipt mirrors the original journal booking.
+            recorded = receipt.recorded_state or next_param
+            effective_vector = list(recorded.as_vector())
+            effective_digest = receipt.recorded_digest or merged.reduction_digest
+        else:
+            self.tension_loop.set_state(next_param)
+            self.bias_fence.register_baseline(coil_id, merged)
+            effective_vector = list(next_param.as_vector())
+            effective_digest = merged.reduction_digest
         return {
             "committed": True,
             "coil_id": receipt.coil_id,
@@ -213,13 +270,25 @@ class AnnealBatchCoordinator:
             "lock_rev": receipt.lock_rev,
             "deduplicated": receipt.deduplicated,
             "isolated_spike_count": isolated_count,
-            "reduction_digest": merged.reduction_digest,
-            "param_vector": list(next_param.as_vector()),
+            "reduction_digest": effective_digest,
+            "param_vector": effective_vector,
         }
 
     def retract_coil_shard(self, coil_id: str, shard_id: str, expected_lock_rev: int) -> Dict[str, Any]:
-        """Retract a committed shard from WAL and synchronize tension accumulator state."""
-        receipt = self.wal_store.retract_coil_shard(coil_id, shard_id, expected_lock_rev)
+        """Retract a committed shard and rebuild the coil snapshot from the remaining shards."""
+        # Rebuild the authoritative state *without* the retracted shard before touching the WAL,
+        # so the post-retraction snapshot still equals a full-coil trial over the remaining data.
+        active_rev = self.wal_store.get_active_recipe().recipe_rev
+        merged, restored_state = self._rebuild_coil_state(
+            coil_id, active_rev, exclude_shard_ids=[shard_id]
+        )
+        receipt = self.wal_store.retract_coil_shard(
+            coil_id,
+            shard_id,
+            expected_lock_rev,
+            restored_state_override=restored_state,
+            restored_digest_override=merged.reduction_digest,
+        )
         self.tension_loop.set_state(receipt.restored_state)
         return {
             "retracted": True,
@@ -228,6 +297,114 @@ class AnnealBatchCoordinator:
             "retracted_keys": list(receipt.retracted_keys),
             "new_lock_rev": receipt.new_lock_rev,
             "restored_param_vector": list(receipt.restored_state.as_vector()),
+        }
+
+    def co_compute_furnace_batch(
+        self,
+        jobs: Sequence[Mapping[str, object]],
+    ) -> Dict[str, Any]:
+        """Jointly reduce many coils sharing one furnace, then let the system adjudicate each coil.
+
+        Each job is a mapping carrying ``coil_id``, ``shard_id``, ``idempotency_key``,
+        ``expected_lock_rev`` and ``records``. The reduction is computed in one joint pass (so it
+        keeps up with out-of-furnace booking), but the steady-state gate and the WAL booking are
+        strictly per coil: readings from other coils never enter a coil's drift check, and only
+        coils that pass their own single-coil parity/gate are booked. A booked coil's value always
+        equals its own full-coil trial, and a retried idempotency key is applied at most once.
+        """
+        if not jobs:
+            raise ValueError("co_compute_furnace_batch requires at least one job")
+
+        # Phase 1: joint reduction of every shard, keeping each coil's envelope isolated.
+        shard_plans: List[Dict[str, object]] = []
+        for job in jobs:
+            coil_id = str(job["coil_id"])
+            shard_id = str(job["shard_id"])
+            envelope, isolated = self._reduce_shard_to_envelope(job["records"], shard_id)
+            shard_plans.append(
+                {
+                    "coil_id": coil_id,
+                    "shard_id": shard_id,
+                    "idempotency_key": str(job["idempotency_key"]),
+                    "expected_lock_rev": int(job.get("expected_lock_rev", 0)),
+                    "envelope": envelope,
+                    "isolated_spike_count": isolated,
+                }
+            )
+
+        # Phase 2: per-coil deterministic rebuild + single-coil steady-state adjudication.
+        admitted_coils: List[str] = []
+        rejected_coils: List[Dict[str, Any]] = []
+        bookings: List[Dict[str, Any]] = []
+        for plan in shard_plans:
+            coil_id = str(plan["coil_id"])
+            envelope = plan["envelope"]  # type: ignore[assignment]
+            merged, next_param = self._rebuild_coil_state(
+                coil_id, envelope.recipe_rev, extra_envelopes=[envelope]
+            )
+            prev_param = self.tension_loop.get_state(merged.recipe_rev)
+            decision = self.bias_fence.evaluate_drift(
+                merged,
+                prev_param_state=prev_param,
+                next_param_state=next_param,
+                coil_id=coil_id,
+            )
+            if not decision.admitted:
+                rejected_coils.append(
+                    {
+                        "coil_id": coil_id,
+                        "shard_id": str(plan["shard_id"]),
+                        "reasons": list(decision.reasons),
+                        "max_temp_drift_c": decision.max_temp_drift_c,
+                        "max_stress_drift_mpa": decision.max_stress_drift_mpa,
+                    }
+                )
+                continue
+            admitted_coils.append(coil_id)
+            bookings.append((plan, merged, next_param))  # type: ignore[arg-type]
+
+        # Phase 3: book only the admitted coils; each WAL commit stays atomic and idempotent.
+        booked_results: List[Dict[str, Any]] = []
+        for plan, merged, next_param in bookings:
+            coil_id = str(plan["coil_id"])
+            receipt = self.wal_store.commit_coil_shard(
+                coil_id=coil_id,
+                shard_id=str(plan["shard_id"]),
+                idempotency_key=str(plan["idempotency_key"]),
+                expected_lock_rev=int(plan["expected_lock_rev"]),
+                param_state=next_param,
+                reduction_digest=merged.reduction_digest,
+                envelope=plan["envelope"],
+            )
+            if not receipt.deduplicated:
+                self.tension_loop.set_state(next_param)
+                self.bias_fence.register_baseline(coil_id, merged)
+                recorded_state = next_param
+                recorded_digest = merged.reduction_digest
+            else:
+                recorded_state = receipt.recorded_state or next_param
+                recorded_digest = receipt.recorded_digest or merged.reduction_digest
+            booked_results.append(
+                {
+                    "committed": True,
+                    "coil_id": receipt.coil_id,
+                    "shard_id": receipt.shard_id,
+                    "idempotency_key": receipt.idempotency_key,
+                    "lock_rev": receipt.lock_rev,
+                    "deduplicated": receipt.deduplicated,
+                    "isolated_spike_count": int(plan["isolated_spike_count"]),
+                    "reduction_digest": recorded_digest,
+                    "param_vector": list(recorded_state.as_vector()),
+                }
+            )
+
+        return {
+            "joint_reduction_count": len(shard_plans),
+            "admitted_coil_count": len(admitted_coils),
+            "rejected_coil_count": len(rejected_coils),
+            "admitted_coil_ids": admitted_coils,
+            "rejected_coils": rejected_coils,
+            "bookings": booked_results,
         }
 
     def activate_recipe(
@@ -285,6 +462,55 @@ class AnnealBatchCoordinator:
             "mismatch_details": list(rep.mismatch_details),
         }
 
+    def run_resource_gate(self, base_count: int = 300) -> Dict[str, Any]:
+        """Adjudicate the 4x measurement-point load against the 5x time/memory budget."""
+        report = self.parity.run_quadruple_load_gate(base_count=base_count)
+        return asdict(report)
+
+    def verify_coil_booking_parity(
+        self,
+        coil_id: str,
+        full_coil_records: Iterable[StripTelemetrySample | Mapping[str, object]],
+    ) -> Dict[str, Any]:
+        """Adjudicate whether a coil's journaled booking equals its full-coil trial."""
+        abs_tol = float(self.settings.get("parity_abs_tol", 1e-11))
+
+        # Reference: full-coil trial reduced and stepped exactly once from a clean base.
+        ref_envelope, _ = self._reduce_shard_to_envelope(full_coil_records, "trial-full")
+        recipe_rev = ref_envelope.recipe_rev
+        trial_loop = TensionAccumLoopService(config=self.tension_loop.config, active_recipe_rev=recipe_rev)
+        trial_state = trial_loop.step_envelopes([ref_envelope])
+
+        # Journaled booking rebuilt deterministically from every committed shard.
+        stored_envelopes = self.wal_store.load_committed_envelopes(coil_id, max_recipe_rev=recipe_rev)
+        if not stored_envelopes:
+            return {
+                "coil_id": coil_id,
+                "passed": False,
+                "reason": "no_committed_shards",
+                "reference_digest": ref_envelope.reduction_digest,
+                "journal_digest": "",
+            }
+        journal_envelope = self.reducer.merge_envelopes(stored_envelopes)
+        journal_loop = TensionAccumLoopService(config=self.tension_loop.config, active_recipe_rev=recipe_rev)
+        journal_state = journal_loop.step_envelopes([journal_envelope])
+
+        ref_vec = trial_state.as_vector()
+        journal_vec = journal_state.as_vector()
+        max_param_diff = max((abs(a - b) for a, b in zip(ref_vec, journal_vec)), default=0.0)
+        digest_matched = ref_envelope.reduction_digest == journal_envelope.reduction_digest
+        passed = digest_matched and max_param_diff <= abs_tol
+        return {
+            "coil_id": coil_id,
+            "passed": passed,
+            "reference_digest": ref_envelope.reduction_digest,
+            "journal_digest": journal_envelope.reduction_digest,
+            "digest_matched": digest_matched,
+            "max_param_vector_diff": max_param_diff,
+            "journal_shard_ids": list(journal_envelope.shard_ids),
+            "active_count": journal_envelope.total_active,
+        }
+
     def run_fault_replay(self) -> Dict[str, Any]:
         """Replay deterministic edge/fault scenarios and verify recovery invariants."""
         checks: Dict[str, bool] = {}
@@ -330,6 +556,88 @@ class AnnealBatchCoordinator:
             cutoff_epoch_ms=1_700_000_000_500,
         )
         checks["future_window_guard"] = future_res["rejected_future_count"] > 0
+
+        # 5. Interrupted/resumed sharded booking must equal the full-coil trial (single-coil parity)
+        resume_records = [
+            StripTelemetrySample(**{**s.__dict__, "coil_id": "COIL-RESUME"})
+            for s in generate_coil_telemetry(20, seed=23, recipe_rev=1, dummy_ratio=0.05)
+        ]
+        half = len(resume_records) // 2
+        part_a, part_b = resume_records[:half], resume_records[half:]
+        shuffled_b = list(reversed(part_b))
+        self.commit_coil_batch("COIL-RESUME", "resume-a", "resume-k1", 0, part_a)
+        self.commit_coil_batch("COIL-RESUME", "resume-b", "resume-k2", 1, shuffled_b)
+        resume_verdict = self.verify_coil_booking_parity("COIL-RESUME", resume_records)
+        checks["resume_equals_full_coil_trial"] = bool(
+            resume_verdict["passed"] and resume_verdict["digest_matched"]
+        )
+
+        # 6. A retried booking is applied once and its receipt mirrors the original journal entry
+        retry = self.commit_coil_batch("COIL-RESUME", "resume-b", "resume-k2", 1, shuffled_b)
+        prior = self.wal_store.get_coil_snapshot("COIL-RESUME")
+        checks["retry_receipt_matches_original_booking"] = bool(
+            retry["deduplicated"]
+            and prior is not None
+            and all(abs(a - b) <= 1e-12 for a, b in zip(retry["param_vector"], prior.param_state.as_vector()))
+            and retry["reduction_digest"] == prior.reduction_digest
+        )
+
+        # 7. Joint furnace co-compute adjudicates each coil independently; a drifting coil is
+        #    rejected while a healthy coil passes, and other coils never contaminate the gate.
+        healthy = [
+            StripTelemetrySample(**{**s.__dict__, "coil_id": "COIL-JOINT-OK"})
+            for s in generate_coil_telemetry(12, seed=31, recipe_rev=1, dummy_ratio=0.0)
+        ]
+        self.commit_coil_batch("COIL-JOINT-OK", "base-ok", "joint-base-ok", 0, healthy)
+        # Establish a normal baseline for a second coil, then push an over-temperature shard.
+        normal_b = [
+            StripTelemetrySample(**{**s.__dict__, "coil_id": "COIL-JOINT-HOT"})
+            for s in generate_coil_telemetry(12, seed=37, recipe_rev=1, dummy_ratio=0.0)
+        ]
+        self.commit_coil_batch("COIL-JOINT-HOT", "base-hot", "joint-base-hot", 0, normal_b)
+        hot_b = [
+            StripTelemetrySample(
+                **{
+                    **s.__dict__,
+                    "coil_id": "COIL-JOINT-HOT",
+                    "strip_temp_c": s.strip_temp_c + 60.0,
+                    "meter_pos_mm": s.meter_pos_mm + 5_000_000,
+                }
+            )
+            for s in normal_b
+        ]
+        joint = self.co_compute_furnace_batch(
+            [
+                {
+                    "coil_id": "COIL-JOINT-OK",
+                    "shard_id": "joint-ok-2",
+                    "idempotency_key": "joint-ok-k2",
+                    "expected_lock_rev": 1,
+                    "records": healthy,
+                },
+                {
+                    "coil_id": "COIL-JOINT-HOT",
+                    "shard_id": "joint-hot-2",
+                    "idempotency_key": "joint-hot-k2",
+                    "expected_lock_rev": 1,
+                    "records": hot_b,
+                },
+            ]
+        )
+        admitted = set(joint["admitted_coil_ids"])
+        rejected_ids = {item["coil_id"] for item in joint["rejected_coils"]}
+        checks["co_compute_adjudicates_per_coil"] = (
+            "COIL-JOINT-OK" in admitted
+            and "COIL-JOINT-HOT" in rejected_ids
+            and joint["admitted_coil_count"] == 1
+            and joint["rejected_coil_count"] == 1
+        )
+
+        # 8. The 4x-point load stays inside the 5x elapsed-time and peak-memory budget.
+        gate = self.run_resource_gate(base_count=240)
+        checks["quadruple_load_within_five_x_budget"] = bool(
+            gate["passed"] and gate["time_within_budget"] and gate["memory_within_budget"]
+        )
 
         return {
             "all_passed": all(checks.values()),
